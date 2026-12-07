@@ -8,7 +8,7 @@
 
 Pipeline tidak tahu apa yang dilakukan dengan hasil inferensi; itu urusan `loop_fn`.
 `args` adalah hasil argparse dari main.py; yang dipakai: device, speaker, gain,
-model, vad_threshold, window, hop.
+model, threads, vad_threshold, window, hop.
 """
 
 from __future__ import annotations
@@ -120,6 +120,13 @@ def jalankan(
     if penangkap is None:
         return 1
     resample = buat_resampler(penangkap.samplerate)
+
+    # Batasi thread PyTorch SEBELUM VAD/model dimuat, supaya inferensi tidak
+    # memakan semua core dan membuat audio ke speaker tersendat.
+    import torch
+
+    torch.set_num_threads(args.threads)
+    log.debug("PyTorch memakai %d thread.", torch.get_num_threads())
 
     # --- VAD ---
     try:

@@ -26,6 +26,15 @@ HOP_SEC = 0.3
 PREROLL_SEC = 0.3
 """Audio sebelum VAD memicu 'start', supaya awal kata tidak terpotong."""
 
+TORCH_THREADS = 4
+"""Jumlah thread PyTorch (VAD + model emosi).
+
+Default PyTorch = semua core. Di board 8 core (mis. RK3588: 4 core besar + 4
+core kecil) model jadi memakan seluruh CPU tiap kali menebak, dan audio yang
+diteruskan ke speaker Bluetooth ikut tersendat. Empat thread menyisakan core
+untuk audio.
+"""
+
 SMOOTH_ALPHA = 0.4
 """Bobot tebakan baru saat smoothing. 1.0 = tanpa smoothing, kecil = lebih kalem.
 

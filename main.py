@@ -33,7 +33,14 @@ import logging
 import sys
 from typing import Optional, Union
 
-from konfigurasi import CONF_THRESHOLD, HOP_SEC, MODEL_ID, SMOOTH_ALPHA, WINDOW_SEC
+from konfigurasi import (
+    CONF_THRESHOLD,
+    HOP_SEC,
+    MODEL_ID,
+    SMOOTH_ALPHA,
+    TORCH_THREADS,
+    WINDOW_SEC,
+)
 from pengendali import PengendaliEkspresi
 from pipeline import jalankan, uji_rms
 from servo import ALAMAT_PCA, PengirimServo
@@ -104,6 +111,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=float,
         default=SMOOTH_ALPHA,
         help=f"Bobot tebakan baru, 0-1. 1.0 = tanpa smoothing (default {SMOOTH_ALPHA}).",
+    )
+    p.add_argument(
+        "--threads",
+        type=int,
+        default=TORCH_THREADS,
+        help=f"Jumlah thread PyTorch (default {TORCH_THREADS}). Kecilkan kalau audio speaker "
+        "tersendat saat model menebak.",
     )
     p.add_argument("--verbose", action="store_true", help="Log detail (debug).")
     return p.parse_args(argv)

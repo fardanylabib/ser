@@ -107,6 +107,7 @@ Opsi:
 | `--window 1.5` | Panjang audio yang dinilai tiap tebakan, detik |
 | `--smooth 0.4` | Bobot tebakan baru, 0–1. `1.0` = tanpa smoothing (paling gesit tapi goyah) |
 | `--model ID` | Ganti model SER dari HuggingFace |
+| `--threads 4` | Jumlah thread PyTorch. Kecilkan kalau audio ke speaker tersendat saat model menebak |
 | `--verbose` | Log detail (skor ekspresi dan pose tiap jendela) |
 
 ## Speaker Bluetooth
@@ -355,6 +356,17 @@ Modul Bluetooth audio server belum terpasang (`pulseaudio-module-bluetooth` untu
 **Suara speaker Bluetooth sangat buruk / mono kresek**
 
 Speaker masuk profil headset (HSP/HFP), bukan A2DP: `pactl list short cards`, lalu `pactl set-card-profile <nama-card-bluez> a2dp_sink`.
+
+**Suara di speaker Bluetooth putus-putus**
+
+Bandingkan dulu dengan `--rms` (tanpa VAD/model):
+
+```bash
+python main.py --rms --device <mic> --speaker pulse
+```
+
+- **Mulus di `--rms`, putus di program lengkap:** CPU direbut model. Pasang `rtkit` agar PipeWire mendapat prioritas realtime (`sudo apt install rtkit`, lalu `systemctl --user restart pipewire pipewire-pulse wireplumber`), dan kecilkan `--threads` (mis. `2`).
+- **Putus juga di `--rms`:** kemungkinan besar radio Bluetooth. Pastikan antena board terpasang, dekatkan speaker, dan pindahkan Wi-Fi board ke 5 GHz atau pakai LAN (Wi-Fi 2,4 GHz berebut dengan Bluetooth di chip yang sama).
 
 **Mic gagal dibuka (`Device or resource busy`) setelah PulseAudio/PipeWire terpasang**
 
