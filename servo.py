@@ -12,6 +12,7 @@ Servo ke-n (urutan `pose.SERVO`) dipasang di channel PCA9685 ke-(n-1).
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import Any, Optional
 
@@ -37,27 +38,38 @@ PRESCALE = round(25_000_000 / (4096 * PWM_HZ)) - 1
 
 # Kalibrasi: (tick pada nilai terendah, tick pada nilai tertinggi) tiap servo.
 # 1 tick = 20 ms / 4096 ~ 4,9 µs, jadi 205 tick ~ 1,0 ms, 307 ~ 1,5 ms, 410 ~ 2,0 ms.
-# Nilai terendah/tertinggi = BATAS gerakan sumbernya (-10..10; mulut buka 0..10).
-# Isi awal 1,0-2,0 ms yang aman untuk servo hobi umum, bukan angka keramat:
+# Nilai terendah/tertinggi = BATAS gerakan sumbernya (-10..10; mulut y 0..10).
+# Isi awal bukan angka keramat:
 #  - sempitkan (mis. 250, 370) kalau servo menabrak batas mekanik,
 #  - TUKAR kedua angka (mis. 410, 205) kalau servo terpasang berlawanan arah.
+# Wajah: 1,0-2,0 ms, aman untuk servo hobi umum.
+# Leher: sengaja lebih sempit (1,25-1,75 ms, kira-kira separuh sudut wajah)
+# karena memikul kepala yang berat; lebarkan setelah batas mekaniknya diketahui.
 KALIBRASI: dict[str, tuple[int, int]] = {
-    "kelopak kiri": (205, 410),
-    "kelopak kanan": (205, 410),
-    "alis kiri": (205, 410),
-    "alis kanan": (205, 410),
-    "sudut mulut kiri": (205, 410),
-    "sudut mulut kanan": (205, 410),
-    "mulut buka": (205, 410),
     "mata kiri x": (205, 410),
     "mata kanan x": (205, 410),
-    "mata y": (205, 410),
+    "kelopak kiri": (205, 410),
+    "kelopak kanan": (205, 410),
+    "mata kiri y": (205, 410),
+    "mata kanan y": (205, 410),
     "sudut mata": (205, 410),
+    "mulut x": (205, 410),
+    "mulut y": (205, 410),
+    "kepala x": (256, 358),
+    "kepala miring": (256, 358),
+    "kepala y": (256, 358),
 }
+
+_NAMA_SERVO = [nama for nama, _ in pose.SERVO]
+if sorted(KALIBRASI) != sorted(_NAMA_SERVO) or len(_NAMA_SERVO) > 16:
+    raise RuntimeError(
+        "KALIBRASI (servo.py) harus berisi tepat nama servo di pose.SERVO, maksimal 16 "
+        f"(channel PCA9685). Beda: {sorted(set(KALIBRASI) ^ set(_NAMA_SERVO))}"
+    )
 
 
 def ke_tick(p: dict[str, float]) -> tuple[int, ...]:
-    """Ubah pose (7 gerakan, -10..10) jadi tick PWM untuk 11 servo (urutan `pose.SERVO`)."""
+    """Ubah pose (9 gerakan, -10..10) jadi tick PWM untuk 12 servo (urutan `pose.SERVO`)."""
     hasil = []
     for nama, dof in pose.SERVO:
         lo, hi = pose.BATAS[dof]
@@ -79,10 +91,10 @@ def data_pose(tick: tuple[int, ...]) -> list[int]:
 class PengirimServo:
     """Kirim pose ke PCA9685 lewat I2C Raspberry Pi.
 
-    `kirim` dipanggil berkala oleh thread inferensi (tiap ~0,2 dtk), jadi tidak
-    perlu thread sendiri: ia menulis hanya kalau pose berubah. Kalau PCA9685
-    berhenti menjawab, penulisan dicoba lagi (dan PCA9685 diinisialisasi ulang)
-    tiap RECONNECT_SEC.
+    `kirim` dipanggil thread servo (pengendali.py) 25x per detik, tapi I2C
+    hanya ditulis kalau tick berubah. Kalau PCA9685 berhenti menjawab,
+    penulisan dicoba lagi (dan PCA9685 diinisialisasi ulang) tiap RECONNECT_SEC.
+    `kirim` dan `tutup` dijaga kunci karena `tutup` dipanggil thread utama.
 
     Kalau `bus` kosong (None), tidak ada servo: pose hanya dicetak ke terminal
     tiap kali berubah (uji tanpa hardware).
@@ -97,6 +109,7 @@ class PengirimServo:
         self._putus = False  # sedang dalam kondisi gagal (agar peringatan tidak berulang)
         self._coba_lagi = 0.0  # baru boleh mencoba ulang setelah waktu ini
         self._terakhir_cetak: Optional[str] = None  # mode cetak: baris terakhir
+        self._kunci = threading.Lock()
 
     def buka(self) -> None:
         """Buka bus I2C dan inisialisasi PCA9685; lempar exception kalau gagal.
@@ -132,11 +145,17 @@ class PengirimServo:
         self._terkirim = None  # PCA9685 baru di-reset -> pose harus ditulis ulang
 
     def kirim(self, p: dict[str, float]) -> None:
+        with self._kunci:
+            self._kirim(p)
+
+    def _kirim(self, p: dict[str, float]) -> None:
         if self.bus is None:  # mode cetak: hanya kalau pose berubah
             baris = pose.format_pose(p)
             if baris != self._terakhir_cetak:
                 self._terakhir_cetak = baris
                 print(baris, flush=True)
+            return
+        if self._smbus is None:  # bus sudah ditutup (program sedang berhenti)
             return
 
         tick = ke_tick(p)
@@ -160,12 +179,13 @@ class PengirimServo:
 
     def tutup(self) -> None:
         """Kembalikan semua servo ke netral lalu tutup bus."""
-        if self._smbus is not None and self._siap:
-            try:
-                self._tulis(REG_LED0_ON_L, data_pose(ke_tick(pose.NETRAL)))
-            except OSError:
-                pass
-        self._lepas()
+        with self._kunci:
+            if self._smbus is not None and self._siap:
+                try:
+                    self._tulis(REG_LED0_ON_L, data_pose(ke_tick(pose.NETRAL)))
+                except OSError:
+                    pass
+            self._lepas()
 
     def _lepas(self) -> None:
         try:

@@ -1,9 +1,10 @@
 """SER Terminal — dengar ucapan dari mic, gerakkan servo wajah (Raspberry Pi + PCA9685).
 
 Emosi ucapan dideteksi wav2vec2 SER, diterjemahkan ke 5 ekspresi (senyum, netral,
-sedih, marah, kaget), lalu jadi pose 11 servo yang ditulis langsung ke PCA9685 lewat I2C:
+sedih, marah, kaget), lalu jadi pose 12 servo (wajah + leher) yang ditulis
+langsung ke PCA9685 lewat I2C:
 
-    mic -> VAD -> wav2vec2 -> skor ekspresi -> pose 11 servo
+    mic -> VAD -> wav2vec2 -> skor ekspresi -> pose 12 servo
         --I2C (GPIO2/GPIO3)--> PCA9685 --> servo
 
 File ini hanya perakit (CLI + menyambung objek). Logikanya ada di:
@@ -11,8 +12,8 @@ File ini hanya perakit (CLI + menyambung objek). Logikanya ada di:
     audio.py        PenangkapAudio (sounddevice, non-blocking)
     vad.py          SegmenterVAD (Silero VAD -> jendela ucapan)
     model_emosi.py  PengenalEmosi (wav2vec2 HuggingFace) + peta label -> ekspresi
-    pose.py         tabel pose (7 gerakan -> 11 servo) + blend skor -> pose
-    pengendali.py   PengendaliEkspresi (model -> pose -> servo)
+    pose.py         tabel pose (9 gerakan -> 12 servo) + blend skor -> pose
+    pengendali.py   PengendaliEkspresi (model -> pose -> servo) + lirik/toleh acak
     servo.py        PengirimServo (I2C ke PCA9685; tanpa --i2c-bus = cetak ke terminal)
 
 Tanpa `--i2c-bus`, pose dicetak ke terminal (uji tanpa hardware).

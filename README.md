@@ -1,6 +1,6 @@
 # SER Terminal
 
-Dengarkan ucapan dari mic, lalu gerakkan **servo wajah** robot sesuai emosinya. Emosi ucapan dideteksi dengan *Speech Emotion Recognition*, diterjemahkan ke 5 ekspresi (senyum, netral, sedih, marah, kaget), lalu jadi pose untuk 11 servo wajah yang ditulis langsung ke PCA9685 lewat I2C. Dirancang untuk **Raspberry Pi**. Tidak ada GUI; tanpa servo, pose dicetak ke terminal.
+Dengarkan ucapan dari mic, lalu gerakkan **servo wajah** robot sesuai emosinya. Emosi ucapan dideteksi dengan *Speech Emotion Recognition*, diterjemahkan ke 5 ekspresi (senyum, netral, sedih, marah, kaget), lalu jadi pose untuk 12 servo (wajah + leher) yang ditulis langsung ke PCA9685 lewat I2C. Dirancang untuk **Raspberry Pi**. Tidak ada GUI; tanpa servo, pose dicetak ke terminal.
 
 ```
 Raspberry Pi (mic → VAD → wav2vec2 → pose) --I2C--> PCA9685 --> servo
@@ -25,7 +25,11 @@ mic → callback sounddevice → antrian audio
                               │
                      agregasi label → skor 5 ekspresi (+ EMA)
                               │
-                     blend pose (7 gerakan → 11 servo) → PCA9685 (I2C)
+                     blend pose emosi (9 gerakan)
+                              │
+                     thread servo, 25×/dtk: + lirik mata & toleh kepala acak
+                              │
+                     12 servo → PCA9685 (I2C)
 ```
 
 Capture audio non-blocking: callback mic hanya menyalin blok ke antrian, sementara VAD dan inferensi dikerjakan di luar callback. Selama VAD bilang masih ada ucapan, tiap 0.3 detik model menilai 1.5 detik audio terakhir — jadi pose diperbarui selagi orang bicara, bukan menunggu kalimat selesai. Kalau inferensi tertinggal, jendela lama **dibuang** dan hanya yang terbaru dipakai.
@@ -39,12 +43,12 @@ Capture audio non-blocking: callback mic hanya menyalin blok ke antrian, sementa
 | `audio.py` | `PenangkapAudio` (sounddevice, non-blocking) + resampler |
 | `vad.py` | `SegmenterVAD`: Silero VAD → jendela ucapan |
 | `model_emosi.py` | `PengenalEmosi` (wav2vec2 HuggingFace) + peta label → ekspresi |
-| `pose.py` | Tabel pose (7 gerakan → 11 servo) + blend skor → pose |
+| `pose.py` | Tabel pose (9 gerakan → 12 servo) + blend skor → pose |
 | `pengendali.py` | `PengendaliEkspresi`: model → skor → pose → servo |
 | `servo.py` | `PengirimServo`: I2C ke PCA9685 (tanpa `--i2c-bus` = cetak pose ke terminal) |
 | `konfigurasi.py` | Konstanta bersama (sample rate, ambang, jendela, dst.) |
 
-Hanya lima class, masing-masing menyimpan state: `PenangkapAudio` (stream mic), `SegmenterVAD` (buffer ucapan), `PengenalEmosi` (model), `PengendaliEkspresi` (EMA dan pose terakhir), dan `PengirimServo` (bus I2C). Selebihnya fungsi biasa. Servo dikirim langsung dari thread inferensi, tanpa thread tambahan.
+Hanya enam class, masing-masing menyimpan state: `PenangkapAudio` (stream mic), `SegmenterVAD` (buffer ucapan), `PengenalEmosi` (model), `PengendaliEkspresi` (EMA dan pose emosi terakhir), `GerakAcak` (posisi lirik/toleh acak), dan `PengirimServo` (bus I2C). Selebihnya fungsi biasa. Ada tiga thread: utama (mic + VAD), inferensi (model → pose emosi), dan servo (25×/dtk menggabungkan pose emosi dengan gerak acak lalu menulis ke PCA9685). Thread servo terpisah agar gerak pelan tetap mulus walau model sedang sibuk menebak.
 
 ## Install
 
@@ -120,19 +124,30 @@ Label yang tidak dikenal (model custom) otomatis dipetakan ke netral dengan peri
 
 Skor **tidak** dipakai memilih satu pemenang, melainkan mem-blend pose. Tiap ekspresi punya pose penuh, dan pose akhir = jumlah pose berbobot skor, dikali gerbang keyakinan (`pose = gate × Σ skor × pose_penuh`). Ragu antara dua ekspresi = wajah campuran; makin yakin = amplitudo makin penuh; bingung total = netral. Setelah 2,5 detik tanpa ucapan, pose kembali netral.
 
-Pose dihitung dalam **7 gerakan**, lalu dibagikan ke **11 servo** (kiri dan kanan mendapat nilai sama):
+Pose dihitung dalam **9 gerakan**, lalu dibagikan ke **12 servo** (servo kiri dan kanan mendapat nilai sama). Kiri/kanan dilihat dari sudut pandang robot:
 
 | Gerakan | Rentang | Arti | Servo (channel PCA9685) |
 | --- | --- | --- | --- |
-| buka mata | -10..10 | -10 merem, 0 normal, 10 melotot | 0 kelopak kiri, 1 kelopak kanan |
-| angkat alis | -10..10 | -10 mengernyit, 10 naik | 2 alis kiri, 3 alis kanan |
-| mulut x | -10..10 | -10 menguncup, 10 senyum lebar | 4 sudut mulut kiri, 5 sudut mulut kanan |
-| mulut y | 0..10 | 0 mingkem, 10 menganga | 6 mulut buka |
-| mata x | -10..10 | -10 melirik kiri, 10 kanan | 7 mata kiri x, 8 mata kanan x |
-| mata y | -10..10 | -10 menunduk, 10 mendongak | 9 mata y |
-| sudut mata | -10..10 | -10 miring sedih, 10 miring marah | 10 sudut mata |
+| mata x | -10..10 | -10 melirik kiri, 10 kanan | 0 mata kiri x, 1 mata kanan x |
+| buka mata | -10..10 | -10 merem, 0 normal, 10 melotot | 2 kelopak kiri, 3 kelopak kanan |
+| mata y | -10..10 | -10 melirik bawah, 10 atas | 4 mata kiri y, 5 mata kanan y |
+| sudut mata | -10..10 | -10 V terbalik (sedih), 10 V (marah), dilihat dari depan | 6 sudut mata (satu servo di tengah, dua batang ke kiri-kanan) |
+| mulut x | -10..10 | -10 menguncup, 10 melebar (senyum) | 7 mulut x |
+| mulut y | 0..10 | 0 mingkem, 10 menganga | 8 mulut y |
+| kepala x | -10..10 | -10 menoleh kiri, 10 kanan | 9 kepala x (leher) |
+| kepala miring | -10..10 | -10 miring ke kiri, 10 ke kanan | 10 kepala miring (leher) |
+| kepala y | -10..10 | -10 menunduk/mengangguk, 10 mendongak | 11 kepala y (leher) |
 
-Tabel pose per-ekspresi ada di `pose.py` (`POSE_PENUH`), disusun mengikuti kombinasi Action Unit **FACS** — itu titik awal yang wajar, silakan tuning ke karakter mekanikmu. Nilai `mata y` dan `sudut mata` per ekspresi (kaget mendongak, sedih menunduk, marah miring tajam) adalah **tebakan**, bukan hasil pengukuran; `mata x` sengaja 0 untuk semua ekspresi. Bobot koreksi per ekspresi (mis. `sedih` ×1.8 karena model cenderung menaruh bicara pelan di netral) ada di `pengendali.py` (`BOBOT_EKSPRESI`); itu juga heuristik.
+Tabel pose per-ekspresi ada di `pose.py` (`POSE_PENUH`), disusun mengikuti kombinasi Action Unit **FACS** — itu titik awal yang wajar, silakan tuning ke karakter mekanikmu. Nilai `mata y`, `sudut mata`, dan semua gerakan kepala (sedih menunduk, kaget mendongak, marah dagu turun, senyum memiringkan kepala) adalah **tebakan**, bukan hasil pengukuran. `mata x` dan `kepala x` sengaja 0 untuk semua ekspresi, karena keduanya digerakkan **acak** (lihat di bawah). Bobot koreksi per ekspresi (mis. `sedih` ×1.8 karena model cenderung menaruh bicara pelan di netral) ada di `pengendali.py` (`BOBOT_EKSPRESI`); itu juga heuristik.
+
+**Lirik mata dan toleh kepala acak.** Agar robot tidak terlihat membeku, `mata x` (dua servo bola mata kiri-kanan) dan `kepala x` (servo menoleh) terus berpindah ke sudut acak, diam sebentar, lalu pindah lagi — juga saat tidak ada ucapan. Perpindahannya pelan dengan kurva kosinus (mulai pelan, melambat sebelum berhenti), jadi tidak menyentak. Mata dan kepala bergerak sendiri-sendiri. Gerak acak ditambahkan di atas pose emosi. Atur di `pengendali.py` (`GERAK_ACAK`):
+
+| Gerakan | Rentang | Kecepatan rata-rata | Diam di tiap posisi |
+| --- | --- | --- | --- |
+| `mata x` | -6..6 | 3 satuan/dtk | 1–4 dtk |
+| `kepala x` | -6..6 | 1,5 satuan/dtk (6 satuan ≈ 4 dtk) | 2–6 dtk |
+
+Kecilkan kecepatan agar lebih pelan, kecilkan rentang agar lebih sempit, atau isi `GERAK_ACAK = {}` untuk mematikannya. Sudut sebenarnya tergantung `KALIBRASI`: dengan isi awal, 1 satuan mata ≈ 4,5° dan 1 satuan leher ≈ 2,3° (servo 90° per 1 ms).
 
 ## Pemasangan Hardware (Raspberry Pi)
 
@@ -144,7 +159,7 @@ Pi pin 6  (GND)   → PCA9685 GND      (ground harus bersama dengan catu servo)
 Catu 5–6 V eksternal → terminal V+ PCA9685 (daya servo)
 ```
 
-> **Jangan menyuplai servo dari pin 5V Pi.** 11 servo bisa menarik beberapa ampere saat bergerak bersamaan dan akan mereset (atau merusak) Pi. Pakai catu eksternal, dan sambungkan GND-nya ke GND Pi.
+> **Jangan menyuplai servo dari pin 5V Pi.** 12 servo bisa menarik beberapa ampere saat bergerak bersamaan dan akan mereset (atau merusak) Pi. Tiga servo leher memikul kepala, jadi biasanya servo bertorsi besar dengan arus puncak paling tinggi. Pakai catu eksternal yang kuat, dan sambungkan GND-nya ke GND Pi.
 
 Cek PCA9685 terlihat di bus sebelum menjalankan program:
 
@@ -155,15 +170,15 @@ i2cdetect -y 1        # harus ada "40" (dan "70" = all-call, normal)
 Yang ditulis program ke PCA9685 (semuanya di [servo.py](servo.py)):
 
 - Sekali saat start: inisialisasi (tidur, `PRESCALE` = 121 untuk 50 Hz, mode keluaran, bangun + auto-increment). Kalau PCA9685 tidak menjawab, program berhenti di awal dengan pesan yang jelas.
-- Tiap kali pose berubah: satu transaksi I2C yang menulis 11 channel sekaligus (4 byte per channel: `ON_L, ON_H, OFF_L, OFF_H`). Tidak ada pengulangan kalau pose tetap.
-- Saat program ditutup (Ctrl+C): pose netral.
+- Tiap kali pose berubah: satu transaksi I2C yang menulis 12 channel (0–11) sekaligus (4 byte per channel: `ON_L, ON_H, OFF_L, OFF_H`). Tidak ada pengulangan kalau pose tetap.
+- Saat program ditutup (Ctrl+C): semua servo langsung ke netral, termasuk mata dan kepala yang sedang menoleh. Gerakan terakhir ini tidak pelan.
 - Servo ke-n dipasang di channel PCA9685 ke-(n-1), sesuai tabel di atas. Alamat I2C default `0x40`.
 
-**Kalibrasi servo** ada di `KALIBRASI` di [servo.py](servo.py): untuk tiap servo, tick PWM pada nilai terendah dan tertinggi. Isi awalnya 205–410 tick (≈1,0–2,0 ms), aman untuk servo hobi umum tapi **belum dituning ke mekanikmu**. Sempitkan kalau servo menabrak batas mekanik, dan **tukar kedua angka** kalau servo terpasang berlawanan arah (mis. servo sisi kanan).
+**Kalibrasi servo** ada di `KALIBRASI` di [servo.py](servo.py): untuk tiap servo, tick PWM pada nilai terendah dan tertinggi. Isi awalnya 205–410 tick (≈1,0–2,0 ms) untuk servo wajah, dan sengaja lebih sempit 256–358 tick (≈1,25–1,75 ms, kira-kira separuh sudutnya) untuk tiga servo leher karena memikul kepala. Semuanya **belum dituning ke mekanikmu**. Sempitkan kalau servo menabrak batas mekanik, dan **tukar kedua angka** kalau servo terpasang berlawanan arah (mis. servo sisi kanan).
 
-- Pose berubah langsung tanpa interpolasi, dikirim tiap ~0,3 dtk selama ada ucapan. Gerak servo mengikuti kecepatan servonya sendiri; bila ingin lebih halus, perkecil `--hop` atau tambahkan penghalusan.
+- Thread servo memanggil pengiriman 25× per detik, tapi I2C hanya ditulis kalau ada tick yang berubah. Lirik/toleh acak bergerak mulus; pose emosi berubah langsung tanpa interpolasi tiap ~0,3 dtk selama ada ucapan (gerak servo wajah mengikuti kecepatan servonya sendiri).
 - Kalau PCA9685 berhenti menjawab (kabel lepas / catu mati), program memberi peringatan sekali, lalu mencoba lagi tiap 2 dtk dan menginisialisasi ulang PCA9685 begitu pulih.
-- Tanpa `--i2c-bus`, yang dicetak adalah 7 gerakan, bukan transaksi I2C.
+- Tanpa `--i2c-bus`, yang dicetak adalah 9 gerakan, bukan transaksi I2C.
 
 ## Model
 
