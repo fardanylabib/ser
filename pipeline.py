@@ -4,10 +4,11 @@
         -> resample ke 16 kHz -> Silero VAD (ada ucapan / tidak)
         -> jendela geser tiap `hop` detik selama ada ucapan -> antrian segmen
         -> thread inferensi (`loop_fn`, mis. PengendaliEkspresi.loop)
+    (opsional) callback sounddevice -> speaker (`--speaker`, mis. speaker Bluetooth)
 
 Pipeline tidak tahu apa yang dilakukan dengan hasil inferensi; itu urusan `loop_fn`.
-`args` adalah hasil argparse dari main.py; yang dipakai: device, model,
-vad_threshold, window, hop.
+`args` adalah hasil argparse dari main.py; yang dipakai: device, speaker, gain,
+model, vad_threshold, window, hop.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from audio import PenangkapAudio, buat_resampler, terapkan_gain
+from audio import PemutarSpeaker, PenangkapAudio, buat_resampler, terapkan_gain
 from konfigurasi import SAMPLE_RATE, VAD_FRAME
 from model_emosi import PengenalEmosi
 from vad import SegmenterVAD
@@ -48,20 +49,37 @@ def kirim_terbaru(antrian: queue.Queue, item: Any) -> None:
                 pass
 
 
-def buka_mic(device: Optional[int], antrian: queue.Queue) -> Optional[PenangkapAudio]:
-    """Buka mic; kembalikan None (dan catat error) kalau gagal."""
+def buka_mic(args: argparse.Namespace, antrian: queue.Queue) -> Optional[PenangkapAudio]:
+    """Buka mic, plus speaker kalau `--speaker` diisi; None (dan catat error) kalau gagal."""
     try:
-        return PenangkapAudio(device, antrian)
+        penangkap = PenangkapAudio(args.device, antrian)
     except Exception as exc:
         log.error("Gagal membuka mic: %s", exc)
         log.error("Cek daftar device dengan: python main.py --list-devices")
         return None
 
+    if args.speaker is None:
+        return penangkap
+    try:
+        penangkap.pemutar = PemutarSpeaker(
+            args.speaker, penangkap.samplerate, penangkap.blocksize, args.gain
+        )
+    except Exception as exc:
+        penangkap.stream.close()
+        log.error("Gagal membuka speaker %r: %s", args.speaker, exc)
+        log.error(
+            "Speaker Bluetooth diputar lewat PulseAudio/PipeWire: pakai --speaker pulse "
+            "(lihat README bagian Speaker Bluetooth)."
+        )
+        return None
+    log.info("Audio mic diteruskan ke speaker: %s", penangkap.pemutar.nama)
+    return penangkap
+
 
 def uji_rms(args: argparse.Namespace) -> int:
     """Mode uji: cetak level RMS mic supaya jelas audio benar-benar masuk."""
     antrian_audio: queue.Queue = queue.Queue()
-    penangkap = buka_mic(args.device, antrian_audio)
+    penangkap = buka_mic(args, antrian_audio)
     if penangkap is None:
         return 1
 
@@ -98,7 +116,7 @@ def jalankan(
     berhenti = threading.Event()
 
     # --- buka mic dulu, biar error device ketahuan sebelum download model ---
-    penangkap = buka_mic(args.device, antrian_audio)
+    penangkap = buka_mic(args, antrian_audio)
     if penangkap is None:
         return 1
     resample = buat_resampler(penangkap.samplerate)

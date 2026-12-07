@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import queue
-from typing import Any, Callable, Optional
+from collections import deque
+from typing import Any, Callable, Optional, Union
 
 import numpy as np
 
@@ -12,12 +13,67 @@ from konfigurasi import SAMPLE_RATE
 
 log = logging.getLogger("ser.audio")
 
+SPEAKER_BUFFER_SEC = 0.5
+"""Batas audio yang boleh menumpuk menunggu diputar speaker (lihat PemutarSpeaker)."""
+
+
+class PemutarSpeaker:
+    """Putar ulang audio mic ke speaker, mis. speaker Bluetooth lewat PulseAudio/PipeWire.
+
+    Callback mic hanya `append` blok ke deque, dan callback speaker hanya
+    `popleft`. Keduanya thread-safe dan tidak pernah menunggu. Jam mic dan
+    speaker tidak pernah persis sama:
+      - speaker lebih lambat: deque penuh, dan blok terlama terbuang otomatis
+        (`maxlen`), jadi jeda tidak terus bertambah;
+      - speaker lebih cepat: deque kosong, dan speaker memutar hening satu blok.
+    """
+
+    def __init__(
+        self, device: Union[int, str], samplerate: int, blocksize: int, gain: float
+    ) -> None:
+        import sounddevice as sd
+
+        self._gain = gain
+        self._blok: deque[np.ndarray] = deque(
+            maxlen=max(1, round(SPEAKER_BUFFER_SEC * samplerate / blocksize))
+        )
+        self.stream = sd.OutputStream(
+            device=device,
+            channels=1,
+            samplerate=samplerate,
+            dtype="float32",
+            # Ukuran blok sama dengan mic, jadi satu blok mic = satu panggilan callback.
+            blocksize=blocksize,
+            # Buffer besar: callback ini butuh GIL, yang kadang sedang dipegang thread
+            # inferensi. Buffer tipis = suara putus-putus di speaker.
+            latency="high",
+            callback=self._callback,
+        )
+        self.nama = sd.query_devices(self.stream.device)["name"]
+
+    def kirim(self, blok: np.ndarray) -> None:
+        """Dipanggil dari callback mic. Tidak pernah menunggu."""
+        self._blok.append(blok)
+
+    def _callback(self, outdata: np.ndarray, frames: int, waktu: Any, status: Any) -> None:
+        if status:
+            log.debug("Status speaker: %s", status)
+        try:
+            blok = self._blok.popleft()
+        except IndexError:  # mic belum mengirim blok baru: putar hening
+            outdata.fill(0)
+            return
+        n = min(frames, len(blok))
+        outdata[:n, 0] = terapkan_gain(blok[:n], self._gain)
+        outdata[n:] = 0
+
 
 class PenangkapAudio:
     """Buka input stream sounddevice dan lempar blok audio ke antrian.
 
     Callback sengaja dibuat sangat ringan (hanya copy + put) agar tidak pernah
-    mem-block PortAudio. Resample dan VAD dikerjakan di thread lain.
+    mem-block PortAudio. Resample dan VAD dikerjakan di thread lain. Kalau
+    `pemutar` diisi, blok yang sama juga diteruskan ke speaker.
     """
 
     def __init__(self, device: Optional[int], antrian: queue.Queue) -> None:
@@ -26,13 +82,15 @@ class PenangkapAudio:
         self._sd = sd
         self._antrian = antrian
         self.device = device
+        self.pemutar: Optional[PemutarSpeaker] = None
         self.samplerate = self._pilih_samplerate(device)
+        self.blocksize = int(self.samplerate * 0.032)
         self.stream = sd.InputStream(
             device=device,
             channels=1,
             samplerate=self.samplerate,
             dtype="float32",
-            blocksize=int(self.samplerate * 0.032),
+            blocksize=self.blocksize,
             # Buffer PortAudio dibuat besar. Default "low" terlalu tipis untuk mic USB
             # di Raspberry Pi: sedikit telat membaca saja sudah "input overflow" dan
             # audio bolong. Imbalannya hanya jeda tangkap sekian puluh ms.
@@ -56,15 +114,23 @@ class PenangkapAudio:
     def _callback(self, indata: np.ndarray, frames: int, waktu: Any, status: Any) -> None:
         if status:
             log.debug("Status stream: %s", status)
-        self._antrian.put(indata[:, 0].copy())
+        blok = indata[:, 0].copy()
+        self._antrian.put(blok)
+        if self.pemutar is not None:
+            self.pemutar.kirim(blok)
 
     def __enter__(self) -> "PenangkapAudio":
+        if self.pemutar is not None:
+            self.pemutar.stream.start()
         self.stream.start()
         return self
 
     def __exit__(self, *exc: Any) -> None:
         self.stream.stop()
         self.stream.close()
+        if self.pemutar is not None:
+            self.pemutar.stream.stop()
+            self.pemutar.stream.close()
 
 
 def terapkan_gain(blok: np.ndarray, gain: float) -> np.ndarray:

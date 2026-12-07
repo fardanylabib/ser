@@ -32,7 +32,7 @@ mic → callback sounddevice → antrian audio
                      12 servo → PCA9685 (I2C)
 ```
 
-Capture audio non-blocking: callback mic hanya menyalin blok ke antrian, sementara VAD dan inferensi dikerjakan di luar callback. Selama VAD bilang masih ada ucapan, tiap 0.3 detik model menilai 1.5 detik audio terakhir — jadi pose diperbarui selagi orang bicara, bukan menunggu kalimat selesai. Kalau inferensi tertinggal, jendela lama **dibuang** dan hanya yang terbaru dipakai.
+Capture audio non-blocking: callback mic hanya menyalin blok ke antrian, sementara VAD dan inferensi dikerjakan di luar callback. Selama VAD bilang masih ada ucapan, tiap 0.3 detik model menilai 1.5 detik audio terakhir — jadi pose diperbarui selagi orang bicara, bukan menunggu kalimat selesai. Kalau inferensi tertinggal, jendela lama **dibuang** dan hanya yang terbaru dipakai. Dengan `--speaker`, callback mic juga meneruskan blok yang sama ke speaker (lihat [Speaker Bluetooth](#speaker-bluetooth)).
 
 ## Struktur Kode
 
@@ -40,7 +40,7 @@ Capture audio non-blocking: callback mic hanya menyalin blok ke antrian, sementa
 | --- | --- |
 | `main.py` | Perakit: baca opsi CLI, pilih tujuan pose, jalankan pipeline |
 | `pipeline.py` | `jalankan()`: mic → resample → VAD → thread inferensi; `uji_rms()` untuk tes mic |
-| `audio.py` | `PenangkapAudio` (sounddevice, non-blocking) + resampler |
+| `audio.py` | `PenangkapAudio` (sounddevice, non-blocking), `PemutarSpeaker` (teruskan suara mic ke speaker) + resampler |
 | `vad.py` | `SegmenterVAD`: Silero VAD → jendela ucapan |
 | `model_emosi.py` | `PengenalEmosi` (wav2vec2 HuggingFace) + peta label → ekspresi |
 | `pose.py` | Tabel pose (9 gerakan → 12 servo) + blend skor → pose |
@@ -48,7 +48,7 @@ Capture audio non-blocking: callback mic hanya menyalin blok ke antrian, sementa
 | `servo.py` | `PengirimServo`: I2C ke PCA9685 (tanpa `--i2c-bus` = cetak pose ke terminal) |
 | `konfigurasi.py` | Konstanta bersama (sample rate, ambang, jendela, dst.) |
 
-Hanya enam class, masing-masing menyimpan state: `PenangkapAudio` (stream mic), `SegmenterVAD` (buffer ucapan), `PengenalEmosi` (model), `PengendaliEkspresi` (EMA dan pose emosi terakhir), `GerakAcak` (posisi lirik/toleh acak), dan `PengirimServo` (bus I2C). Selebihnya fungsi biasa. Ada tiga thread: utama (mic + VAD), inferensi (model → pose emosi), dan servo (25×/dtk menggabungkan pose emosi dengan gerak acak lalu menulis ke PCA9685). Thread servo terpisah agar gerak pelan tetap mulus walau model sedang sibuk menebak.
+Hanya tujuh class, masing-masing menyimpan state: `PenangkapAudio` (stream mic), `PemutarSpeaker` (stream speaker + penyangga blok), `SegmenterVAD` (buffer ucapan), `PengenalEmosi` (model), `PengendaliEkspresi` (EMA dan pose emosi terakhir), `GerakAcak` (posisi lirik/toleh acak), dan `PengirimServo` (bus I2C). Selebihnya fungsi biasa. Ada tiga thread: utama (mic + VAD), inferensi (model → pose emosi), dan servo (25×/dtk menggabungkan pose emosi dengan gerak acak lalu menulis ke PCA9685). Thread servo terpisah agar gerak pelan tetap mulus walau model sedang sibuk menebak.
 
 ## Install
 
@@ -98,6 +98,7 @@ Opsi:
 | `--i2c-bus N` | Nomor bus I2C (`1` = `/dev/i2c-1`, pin GPIO2/GPIO3). Kosong = hanya cetak pose |
 | `--list-devices` | Tampilkan semua device audio beserta index-nya |
 | `--device N` | Pilih mic tertentu berdasarkan index |
+| `--speaker pulse` | Teruskan suara mic ke speaker (index atau nama device). Untuk speaker Bluetooth pakai `pulse`, lihat [Speaker Bluetooth](#speaker-bluetooth). Kosong = tidak diteruskan |
 | `--gain 1.0` | Penguat amplitudo mic. Naikkan (mis. `4`) kalau mic terlalu pelan padahal gain ALSA sudah maksimum |
 | `--rms` | Mode uji: cetak level mic saja, tanpa VAD/model/servo |
 | `--threshold 0.4` | Ambang bawah gerbang keyakinan; di bawahnya pose memudar ke netral |
@@ -107,6 +108,82 @@ Opsi:
 | `--smooth 0.4` | Bobot tebakan baru, 0–1. `1.0` = tanpa smoothing (paling gesit tapi goyah) |
 | `--model ID` | Ganti model SER dari HuggingFace |
 | `--verbose` | Log detail (skor ekspresi dan pose tiap jendela) |
+
+## Speaker Bluetooth
+
+Suara yang masuk ke mic bisa diteruskan apa adanya ke speaker Bluetooth dengan `--speaker pulse`. Program tetap memakai **satu** aliran mic: blok audio yang sama masuk ke VAD/model dan ke speaker, jadi tidak ada dua program berebut mic.
+
+```
+mic → callback sounddevice ─┬→ antrian → resample → VAD → model → servo
+                            └→ speaker: ALSA "pulse" → PulseAudio/PipeWire → Bluetooth (A2DP)
+```
+
+ALSA saja tidak bisa memutar ke Bluetooth; perlu audio server (PulseAudio atau PipeWire) yang menjembatani BlueZ. Program membuka device ALSA `pulse`, yang memutar ke **sink default** audio server, jadi speaker Bluetooth cukup dijadikan sink default. Langkah di bawah untuk Debian/Ubuntu (termasuk image Orange Pi).
+
+**1. Pasang paket.** Cek dulu apakah sudah ada audio server:
+
+```bash
+pactl info | grep "Server Name"    # "pulseaudio" atau "PulseAudio (on PipeWire ...)"
+```
+
+Kalau perintah tidak ditemukan / tidak ada server, pasang PulseAudio:
+
+```bash
+sudo apt install -y bluez pulseaudio pulseaudio-module-bluetooth pulseaudio-utils libasound2-plugins
+```
+
+Kalau ternyata sudah PipeWire, cukup tambah dukungan Bluetooth-nya (jangan pasang `pulseaudio`, bentrok):
+
+```bash
+sudo apt install -y bluez pipewire-pulse wireplumber libspa-0.2-bluetooth pulseaudio-utils libasound2-plugins
+```
+
+`libasound2-plugins` menyediakan device ALSA `pulse` yang dibuka program. Lalu:
+
+```bash
+sudo usermod -aG bluetooth,audio $USER   # lalu logout/login
+sudo systemctl enable --now bluetooth
+bluetoothctl show                        # harus ada "Controller ..." dengan "Powered: yes"
+```
+
+Kalau `bluetoothctl show` tidak menampilkan controller, board tidak punya Bluetooth bawaan atau driver-nya belum aktif di image tersebut. Cek manual board, atau pakai dongle Bluetooth USB.
+
+**2. Pair speaker (sekali saja).** Nyalakan speaker dalam mode pairing:
+
+```bash
+bluetoothctl
+power on
+agent on
+default-agent
+scan on                       # tunggu nama speaker muncul, catat MAC-nya
+scan off
+pair AA:BB:CC:DD:EE:FF
+trust AA:BB:CC:DD:EE:FF       # supaya tersambung ulang otomatis berikutnya
+connect AA:BB:CC:DD:EE:FF
+quit
+```
+
+**3. Jadikan speaker sink default:**
+
+```bash
+pactl list short sinks                    # PulseAudio: bluez_sink.AA_BB_..., PipeWire: bluez_output.AA_BB_...
+pactl set-default-sink <nama-sink-bluez>  # nama persis dari baris di atas
+```
+
+**4. Uji, lalu jalankan:**
+
+```bash
+python main.py --list-devices                # harus ada device bernama "pulse"
+python main.py --rms --speaker pulse         # bicara ke mic: suara keluar di speaker Bluetooth
+python main.py --i2c-bus N --speaker pulse   # program lengkap + suara diteruskan (N = bus I2C)
+```
+
+Yang perlu diketahui:
+
+- **Feedback/dengung.** Kalau speaker dekat mic, suara speaker tertangkap mic lagi: bisa berdengung, dan model ikut menilai suara yang keluar dari speaker. Jauhkan speaker atau arahkan membelakangi mic, dan mulai dari volume kecil. `--gain` ikut menaikkan volume yang diteruskan.
+- **Suara di speaker telat ratusan milidetik.** Sebagian besar jeda itu berasal dari Bluetooth (A2DP) sendiri, jadi wajar dan bukan bug. Jeda ini tidak memperlambat servo.
+- **Kualitas setara suara telepon yang jernih, bukan musik.** Suara diteruskan pada sample rate mic (16 kHz kalau mic mendukung), cukup untuk suara orang.
+- **Jangan jalankan dengan `sudo`.** Audio server berjalan per user; root tidak melihat speaker Bluetooth milik user Anda. I2C dan audio cukup lewat grup `i2c`/`audio`/`bluetooth`.
 
 ## Ekspresi dan Pose
 
@@ -262,6 +339,26 @@ Sebaliknya, kalau pose terlalu lengket, naikkan `--smooth` (mis. `0.7`).
 **Gagal membuka mic / `PortAudioError`**
 
 Device sedang dipakai aplikasi lain (Zoom, Meet, perekam), atau index device salah. Tutup aplikasi tersebut lalu ulangi, dan verifikasi index dengan `--list-devices`.
+
+**Device `pulse` tidak ada di `--list-devices` / `Gagal membuka speaker 'pulse'`**
+
+`libasound2-plugins` belum terpasang, atau audio server tidak jalan (cek `pactl info`). Jangan jalankan program dengan `sudo`.
+
+**Suara keluar dari jack/HDMI, bukan dari speaker Bluetooth**
+
+Sink default belum speaker Bluetooth: `pactl list short sinks` lalu `pactl set-default-sink <nama-sink-bluez>`. Kalau speaker sempat putus, sambungkan lagi (`bluetoothctl connect AA:BB:CC:DD:EE:FF`), lalu jalankan ulang program kalau suara tidak pindah sendiri.
+
+**Speaker tersambung, tapi tidak ada sink `bluez_...`**
+
+Modul Bluetooth audio server belum terpasang (`pulseaudio-module-bluetooth` untuk PulseAudio, `libspa-0.2-bluetooth` untuk PipeWire). Setelah memasangnya, restart audio server (`pulseaudio -k`, atau `systemctl --user restart wireplumber pipewire pipewire-pulse`), lalu sambungkan ulang speaker.
+
+**Suara speaker Bluetooth sangat buruk / mono kresek**
+
+Speaker masuk profil headset (HSP/HFP), bukan A2DP: `pactl list short cards`, lalu `pactl set-card-profile <nama-card-bluez> a2dp_sink`.
+
+**Mic gagal dibuka (`Device or resource busy`) setelah PulseAudio/PipeWire terpasang**
+
+Audio server sedang memegang mic. Buka mic lewat audio server juga: `--device` diisi index device `pulse` dari `--list-devices`, lalu pilih mic fisiknya dengan `pactl list short sources` dan `pactl set-default-source <nama>`.
 
 **Inferensi lambat**
 

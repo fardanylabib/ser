@@ -23,6 +23,7 @@ Jalankan:
     python main.py                                          # cetak pose saja
     python main.py --list-devices                           # daftar mic
     python main.py --device 2 --rms                         # uji level mic saja
+    python main.py --rms --speaker pulse                    # uji mic -> speaker Bluetooth
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from typing import Optional
+from typing import Optional, Union
 
 from konfigurasi import CONF_THRESHOLD, HOP_SEC, MODEL_ID, SMOOTH_ALPHA, WINDOW_SEC
 from pengendali import PengendaliEkspresi
@@ -38,6 +39,11 @@ from pipeline import jalankan, uji_rms
 from servo import ALAMAT_PCA, PengirimServo
 
 log = logging.getLogger("ser")
+
+
+def index_atau_nama(nilai: str) -> Union[int, str]:
+    """Angka = index device; selain itu = (sebagian) nama device, mis. "pulse"."""
+    return int(nilai) if nilai.isdigit() else nilai
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -53,6 +59,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
 
     p.add_argument("--device", type=int, default=None, help="Index device input mic.")
+    p.add_argument(
+        "--speaker",
+        type=index_atau_nama,
+        default=None,
+        help="Teruskan suara mic ke speaker ini (index atau nama device). Speaker Bluetooth: "
+        "--speaker pulse. Kosong = tidak diteruskan.",
+    )
     p.add_argument("--list-devices", action="store_true", help="Tampilkan device audio.")
     p.add_argument(
         "--gain",
